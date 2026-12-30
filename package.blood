@@ -1,0 +1,13 @@
+/// A webcam app for Linux laptops: live preview, photos, video and light correction.
+Package {
+    name: "camera"
+    entry: "camera.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "motion" }
+        Dep { name: "image" }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy"] } }
+}

@@ -1,0 +1,187 @@
+/// The parts you touch: the ribbed wheel, the round keys, the shutter and the photo/video slide.
+/// Yellow is the wheel's own colour, and red is kept for recording.
+namespace camera
+
+const TEXT: u8 = 16
+const BOLD: u8 = 17
+
+priv const WHEEL_H: f32 = 40.0
+/// How far the notch sits round the wheel at the end of a setting's range.
+priv const FAR: f32 = 1.15
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn ink() -> ui.Color { rgb(0x17181a) }
+priv fn cap() -> ui.Color { rgb(0xf6f7f8) }
+
+fn word(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
+}
+
+/// A thumbwheel seen from the side. Its black notch sits in the middle when the setting changes nothing.
+fn wheel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let (min, max, rest) = s.knob.range()
+    let value = s.level()
+    let turn = v.spring("turn", (value - rest) / (max - rest), if s.held { motion.INSTANT } else { motion.SETTLE }) * FAR
+    let owner = v.scope_id().child("wheel").child("hit")
+    let slot = v.style(ui.Style { radius: 12.0, bg: .Some(ink()), pad: ui.Insets.all(4.0), focus_for: owner })
+    v.stack("wheel", ui.Box { w: .Fixed(w), h: .Fixed(WHEEL_H + 8.0), style: slot }) { mut v =>
+        v.button_box("hit", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }), .Nudge(0.05))
+        v.describe_label(s.knob.name())
+        v.describe_range(value, min, max, true, true)
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.Grab)
+                .Move => .Some(.Turn((ev.x - ev.start_x) / (w * 0.45) * (max - rest)))
+                .End => .Some(.Drop)
+                .Cancel => .Some(.Drop)
+            }
+        }
+        v.on_key(.Home, ui.Mods {}, .Nudge(min - value))
+        v.on_key(.End, ui.Mods {}, .Nudge(max - value))
+        let tread = v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(rgb(0xffb800)) })
+        v.stack("tread", ui.Box { w: .Fixed(w - 8.0), h: .Fixed(WHEEL_H), style: tread }) { mut v =>
+            v.decorative()
+            v.canvas_static("ribs", ui.Size { w: w - 8.0, h: WHEEL_H }) { mut c => ribs(mut c, w - 8.0, turn) }
+        }
+    }
+}
+
+priv fn bar(mut c: ui.canvas.Ctx, x: f32, width: f32, color: ui.Color) {
+    c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, WHEEL_H), ui.canvas.StrokeStyle { width, ink: color })
+}
+
+priv fn ribs(mut c: ui.canvas.Ctx, w: f32, turn: f32) {
+    let half = w * 0.5
+    // Sixty ribs go all the way round; the ones facing away are skipped.
+    for i in 0..60u64 {
+        let a = i.to_f32() * 0.10472 + turn
+        let facing = std.f32.cos(a)
+        if facing < 0.05 { continue }
+        let x = half + std.f32.sin(a) * half
+        let thick = std.num.max<f32>(w * 0.019 * facing, 1.0)
+        if i == 0 { bar(mut c, x, std.num.max<f32>(thick * 1.1, 2.0), ink()); continue }
+        bar(mut c, x, thick, ui.Color.from_rgb(0xa86400, 0.75))
+        bar(mut c, x + thick * 0.62, thick * 0.24, ui.Color.from_rgb(0xffe9a8, 0.85 * facing))
+    }
+    // The sides fall into shadow as they curve away.
+    for i in 0..24u64 {
+        let k = i.to_f32()
+        let fade = 1.0 - k / 24.0
+        let step = w * 0.008
+        let dark = ui.Color.from_rgb(0x2b1700, 0.62 * fade * fade)
+        bar(mut c, step * (k + 0.5), step, dark)
+        bar(mut c, w - step * (k + 0.5), step, dark)
+    }
+}
+
+/// The words over the wheel say what it turns.
+fn choices(s: State, mut v: ui.View<Msg>) {
+    v.row("choices", ui.Box { h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+        for k in [Knob.Zoom, .Light, .Contrast, .Color, .Warmth] {
+            let on = k == s.knob
+            choice(mut v, k.name(), on, .Pick(k))
+            v.describe_radio(on)
+        }
+        v.space()
+        if s.zoom != 1.0 || s.look != (camera.look.Look {}) { choice(mut v, "Reset", false, .Reset) }
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, name: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style {
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        bg: .Some(if on { ink() } else { ui.Color.clear() })
+        hover_bg: .Some(if on { ink() } else { ui.Color.from_rgb(0x17181a, 0.08) })
+        color: .Some(if on { cap() } else { rgb(0x44484d) })
+        font: ui.Font.sized(14.0, TEXT)
+        focus_for: v.scope_id().child(name)
+    })
+    v.button_box(name, name, .Hug, .Fixed(28.0), look, move msg)
+}
+
+/// A round key with its name underneath. A pressed-in key is black.
+fn round_key(mut v: ui.View<Msg>, name: str, which: Icon, on: bool, text: str, move msg: Msg) {
+    v.col(name, ui.Box { w: .Fixed(52.0), align: .Center, gap: 7.0 }) { mut v =>
+        v.stack("key", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0) }) { mut v =>
+            let id = v.scope_id().child("hit")
+            let face = if on { ink() } else { cap() }
+            v.button_box("hit", "", .Fill, .Fill, v.style(ui.Style {
+                corners: .Circle
+                bg: .Some(face)
+                hover_bg: .Some(if on { rgb(0x2c2e32) } else { rgb(0xffffff) })
+                pressed_bg: .Some(if on { rgb(0x3a3d42) } else { rgb(0xdfe2e6) })
+                shadow_blur: if on { 0.0 } else { 5.0 }
+                shadow_dy: if on { 0.0 } else { 2.0 }
+                shadow_alpha: if on { 0.0 } else { 0.24 }
+                focus_for: id
+            }), move msg)
+            v.describe_label(name)
+            v.describe_switch(on)
+            v.col("mark", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                let color = if on { cap() } else { ink() }
+                if text.is_empty() { icon(mut v, which, color) } else { word(mut v, "text", text, 17.0, BOLD, color) }
+            }
+        }
+        word(mut v, "name", name, 13.0, TEXT, rgb(0x44484d))
+        v.decorative()
+    }
+}
+
+/// White for photos, red for video, with a white square to stop. It dips when a photo is taken.
+fn shutter(s: State, mut v: ui.View<Msg>) {
+    let label = if s.recording { "Stop recording" } else if s.due_ns > 0 { "Cancel countdown" } else if s.video { "Record video" } else { "Take photo" }
+    let top = if s.video { rgb(0xe5322d) } else { rgb(0xffffff) }
+    let side = 104.0 - 8.0 * v.spring("dip", if s.blink > 0.4 { 1.0 } else { 0.0 }, motion.INSTANT)
+    let well = v.style(ui.Style { corners: .Circle, bg: .Some(ink()), opacity: if s.live { 1.0 } else { 0.4 } })
+    v.stack("shutter", ui.Box { w: .Fixed(120.0), h: .Fixed(120.0), style: well }) { mut v =>
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let id = v.scope_id().child("press")
+            let low = if s.video { rgb(0xc3211d) } else { rgb(0xd5d9de) }
+            v.button_box("press", "", .Fixed(side), .Fixed(side), v.style(ui.Style {
+                corners: .Circle
+                bg: .Some(top)
+                pressed_bg: .Some(low)
+                border_w: 5.0
+                border: .Some(if s.video { rgb(0xd42823) } else { rgb(0xe9ebee) })
+                focus_for: id
+            }), .Press)
+            v.describe_label(label)
+        }
+        if s.recording {
+            v.col("stop", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.rect("square", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(rgb(0xffffff)) }) })
+            }
+        }
+    }
+}
+
+/// A cap that slides between the two words.
+fn mode(s: State, mut v: ui.View<Msg>, w: f32) {
+    let half = (w - 8.0) * 0.5
+    let at = v.spring("mode", if s.video { half } else { 0.0 }, motion.SNAP)
+    let slot = v.style(ui.Style { radius: 12.0, bg: .Some(rgb(0xb9bec5)), pad: ui.Insets.all(4.0) })
+    v.stack("mode", ui.Box { w: .Fixed(w), h: .Fixed(48.0), style: slot }) { mut v =>
+        let pad = ui.Insets { left: at, top: 0.0, right: 0.0, bottom: 0.0 }
+        v.row("slide", ui.Box { h: .Fill, style: v.style(ui.Style { pad }) }) { mut v =>
+            v.decorative()
+            v.rect("cap", ui.Box { w: .Fixed(half), h: .Fixed(40.0), style: v.style(ui.Style {
+                radius: 9.0, bg: .Some(cap()), shadow_blur: 4.0, shadow_dy: 1.5, shadow_alpha: 0.25
+            }) })
+        }
+        v.row("words", ui.Box { h: .Fill }) { mut v =>
+            side(mut v, "Photo", half, !s.video, .Mode(0))
+            side(mut v, "Video", half, s.video, .Mode(1))
+        }
+    }
+}
+
+priv fn side(mut v: ui.View<Msg>, name: str, w: f32, on: bool, move msg: Msg) {
+    v.button_box(name, name, .Fixed(w), .Fixed(40.0), v.style(ui.Style {
+        radius: 9.0, bg: .Some(ui.Color.clear()), color: .Some(if on { ink() } else { rgb(0x33363a) })
+        font: ui.Font.aligned(15.0, if on { BOLD } else { TEXT }, .Center), focus_for: v.scope_id().child(name)
+    }), move msg)
+    v.describe_radio(on)
+}

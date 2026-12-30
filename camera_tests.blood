@@ -1,0 +1,125 @@
+namespace camera.tests
+
+priv fn pixels() -> Vec<u8> { [10, 20, 30, 255, 200, 100, 50, 255, 0, 0, 0, 255, 255, 255, 255, 255] }
+
+test "no correction leaves every pixel alone" {
+    let out: Vec<u8> = []
+    camera.look.apply(pixels().view_of(), 2, 2, camera.look.View {}, camera.look.Tables.of(camera.look.Look {}), mut out)
+    assert out == pixels()
+}
+
+test "mirror swaps left and right" {
+    let out: Vec<u8> = []
+    camera.look.apply(pixels().view_of(), 2, 2, camera.look.View { mirror: true }, camera.look.Tables.of(camera.look.Look {}), mut out)
+    assert out[0] == 200 && out[4] == 10 && out[8] == 255 && out[12] == 0
+}
+
+test "every zoom and look stays inside the picture" (seed: u64, mut random: std.Tape) {
+    let w = 1 + random.pick(9)
+    let h = 1 + random.pick(9)
+    let src: Vec<u8> = Vec.filled(w * h * 4, random.pick(256).to_u8())
+    let amount = random.pick(201).to_f32() / 100.0 - 1.0
+    let look = camera.look.Look { light: amount, contrast: -amount, color: amount, warmth: -amount }
+    let view = camera.look.View { mirror: random.pick(2) == 1, zoom: 1.0 + random.pick(301).to_f32() / 100.0 }
+    let out: Vec<u8> = []
+    camera.look.apply(src.view_of(), w, h, view, camera.look.Tables.of(look), mut out)
+    assert out.len() == src.len()
+}
+
+test "fix light brightens a dark picture and calms a bright one" {
+    let dark: Vec<u8> = Vec.filled(4096, 30u8)
+    let bright: Vec<u8> = Vec.filled(4096, 230u8)
+    assert camera.look.auto(dark.view_of(), camera.look.Look {}).light > 0.3
+    assert camera.look.auto(bright.view_of(), camera.look.Look {}).light < -0.3
+}
+
+test "stacking averages frames and starts afresh" {
+    let s = camera.look.Stack {}
+    s.add([10, 20])
+    s.add([20, 40])
+    assert s.finish() == [15, 30]
+    s.add([7, 7])
+    assert s.finish() == [7, 7]
+}
+
+test "a photo without a timer happens at once" {
+    let s = camera.State { live: true, pressed: true }
+    assert camera.advance(mut s, 5_000_000_000) == .Photo
+    assert camera.advance(mut s, 5_100_000_000) == .None
+}
+
+test "the timer counts down, and a second press cancels it" {
+    let s = camera.State { live: true, timer: 3, pressed: true }
+    assert camera.advance(mut s, 1_000_000_000) == .None && s.left == 3
+    assert camera.advance(mut s, 3_500_000_000) == .None && s.left == 1
+    assert camera.advance(mut s, 4_000_000_000) == .Photo && s.left == 0
+    s.pressed = true
+    assert camera.advance(mut s, 5_000_000_000) == .None
+    s.pressed = true
+    assert camera.advance(mut s, 6_000_000_000) == .None && s.due_ns == 0
+    assert camera.advance(mut s, 60_000_000_000) == .None
+}
+
+test "video starts and stops with the same button, without a timer on stop" {
+    let s = camera.State { live: true, video: true, pressed: true }
+    assert camera.advance(mut s, 1_000_000_000) == .StartVideo
+    s.recording = true
+    s.started_ns = 1_000_000_000
+    s.timer = 10
+    s.pressed = true
+    assert camera.advance(mut s, 66_000_000_000) == .StopVideo
+    assert camera.clock_text(s.seconds) == "1:05"
+}
+
+test "nothing is taken while the camera is off" {
+    let s = camera.State { pressed: true }
+    assert camera.advance(mut s, 1_000_000_000) == .None && s.due_ns == 0
+}
+
+test "the preview keeps its shape in any window" {
+    let a = camera.fit(800.0, 1000.0, 1.6)
+    assert a.w == 800.0 && a.h == 500.0
+    let b = camera.fit(1600.0, 500.0, 1.6)
+    assert b.h == 500.0 && b.w == 800.0
+}
+
+test "a slider value snaps to steps and stays in range" {
+    assert camera.snap(0.52, -1.0, 1.0) == 0.5
+    assert camera.snap(9.0, 1.0, 4.0) == 4.0 && camera.snap(-9.0, -1.0, 1.0) == -1.0
+}
+
+/// Real ffmpeg, with silence that never ends standing in for the microphone.
+test "a recording becomes a finished video with sound" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("camera")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/clip.mp4"
+        let child = camera.recorder.start(64, 48, ["-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"], path)?
+        let frame: Vec<u8> = Vec.filled(64 * 48 * 4, 128u8)
+        for _ in 0..45u64 {
+            let _ = try child.write_all(frame.view_of())
+            std.time.sleep(std.time.millis(33))
+        }
+        let problem = camera.recorder.finish(move child)
+        assert problem == ""
+        let probe = std.sys.command("ffprobe")
+        probe.args = ["-v", "error", "-show_entries", "stream=codec_name:format=duration", "-of", "csv=p=0", path]
+        let out = std.sys.Process.run(probe)?.stdout
+        assert out.contains("h264") && out.contains("aac")
+        let seconds = std.num.parse_f64(out.trim().lines()[2])?
+        assert seconds > 1.2 && seconds < 2.2
+    }
+}
+
+test "the wheel turns the chosen setting from where it was grabbed" {
+    let s = camera.State { knob: .Warmth, look: camera.look.Look { warmth: 0.2 } }
+    camera.update(mut s, .Grab, mut ui.Cmds.new())
+    camera.update(mut s, .Turn(0.3), mut ui.Cmds.new())
+    camera.update(mut s, .Turn(0.4), mut ui.Cmds.new())
+    assert s.look.warmth == 0.6 && s.look.light == 0.0
+    camera.update(mut s, .Turn(9.0), mut ui.Cmds.new())
+    assert s.look.warmth == 1.0
+    camera.update(mut s, .Pick(.Zoom), mut ui.Cmds.new())
+    camera.update(mut s, .Nudge(-0.05), mut ui.Cmds.new())
+    assert s.zoom == 1.0
+}

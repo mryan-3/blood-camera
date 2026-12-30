@@ -1,0 +1,157 @@
+/// What the app knows and how it reacts. Nothing here touches the camera or the disk, so all
+/// of it can be tested.
+namespace camera
+
+@derive(Copy, Eq, Show)
+pub enum Win { Main }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Frame, Press, Cancel, Mode(u64), SwitchMode, Timer(u64)
+    Mirror, Grid, Night, ZoomBy(f32), Auto, Reset
+    Pick(Knob), Grab, Turn(f32), Nudge(f32), Drop
+    OpenLast, Retry
+}
+
+/// What the wheel changes.
+@derive(Copy, Eq, Show)
+pub enum Knob { Zoom, Light, Contrast, Color, Warmth }
+
+/// The smallest and largest settings, and the one that changes nothing.
+pub fn Knob.range(k: Knob) -> (f32, f32, f32) { if k == .Zoom { (1.0, 4.0, 1.0) } else { (-1.0, 1.0, 0.0) } }
+
+pub fn Knob.name(k: Knob) -> str {
+    match k { .Zoom => "Zoom", .Light => "Light", .Contrast => "Contrast", .Color => "Colour", .Warmth => "Warmth" }
+}
+
+/// What the main loop has to do next.
+@derive(Copy, Eq, Show)
+pub enum Action { None, Photo, StartVideo, StopVideo }
+
+pub struct State {
+    video: bool = false
+    timer: u64 = 0
+    mirror: bool = true
+    grid: bool = false
+    night: bool = false
+    zoom: f32 = 1.0
+    look: camera.look.Look = camera.look.Look {}
+
+    knob: Knob = Knob.Light
+    /// The wheel is being dragged, and where its setting was when that began.
+    held: bool = false
+    grabbed: f32 = 0.0
+
+    pressed: bool = false
+    /// When the last photo was taken, for the shutter blink.
+    shot_ns: u64 = 0
+    blink: f32 = 0.0
+    due_ns: u64 = 0
+    left: u64 = 0
+    recording: bool = false
+    started_ns: u64 = 0
+    seconds: u64 = 0
+    /// Night photo frames still to collect.
+    stacking: u64 = 0
+
+    fd: i32 = -1
+    preview: ui.ImageId = ui.ImageId { raw: 0 }
+    last_picture: ui.ImageId = ui.ImageId { raw: 0 }
+    live: bool = false
+    aspect: f32 = 1.7777778
+    auto: bool = false
+    retry: bool = false
+    open_last: bool = false
+    has_last: bool = false
+    last: str = ""
+    note: str = ""
+    problem: str = ""
+}
+
+pub const NIGHT_FRAMES: u64 = 12
+
+pub fn State.busy(s: State) -> bool { s.due_ns > 0 || s.recording || s.stacking > 0 }
+
+/// The setting the wheel is on.
+pub fn State.level(s: State) -> f32 {
+    match s.knob {
+        .Zoom => s.zoom
+        .Light => s.look.light
+        .Contrast => s.look.contrast
+        .Color => s.look.color
+        .Warmth => s.look.warmth
+    }
+}
+
+/// Rounds to steps of 0.05 inside the range.
+pub fn snap(value: f32, min: f32, max: f32) -> f32 {
+    std.num.clamp<f32>(std.f32.round(value * 20.0) / 20.0, min, max)
+}
+
+priv fn set(mut s: State, value: f32) {
+    let (min, max, _) = s.knob.range()
+    let v = snap(value, min, max)
+    match s.knob {
+        .Zoom => s.zoom = v
+        .Light => s.look.light = v
+        .Contrast => s.look.contrast = v
+        .Color => s.look.color = v
+        .Warmth => s.look.warmth = v
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Frame => {}
+        .Press => s.pressed = true
+        .Cancel => { s.due_ns = 0; s.left = 0 }
+        .Mode(i) => if !s.busy() { s.video = i == 1 }
+        .SwitchMode => if !s.busy() { s.video = !s.video }
+        .Timer(i) => if !s.busy() { s.timer = if i == 1 { 3 } else if i == 2 { 10 } else { 0 } }
+        .Mirror => s.mirror = !s.mirror
+        .Grid => s.grid = !s.grid
+        .Night => s.night = !s.night
+        .ZoomBy(d) => { s.knob = .Zoom; s.zoom = std.num.clamp<f32>(s.zoom + d, 1.0, 4.0) }
+        .Pick(k) => s.knob = k
+        .Grab => { s.held = true; s.grabbed = s.level() }
+        .Turn(by) => { let to = s.grabbed + by; set(mut s, to) }
+        .Nudge(by) => { let to = s.level() + by; set(mut s, to) }
+        .Drop => s.held = false
+        .Auto => s.auto = true
+        .Reset => { s.look = camera.look.Look {}; s.zoom = 1.0 }
+        .OpenLast => s.open_last = s.has_last
+        .Retry => s.retry = true
+    }
+}
+
+/// Moves the countdown and the recording clock on to `now`, and says what to do.
+pub fn advance(mut s: State, now: u64) -> Action {
+    s.blink = if s.shot_ns == 0 { 0.0 } else { std.num.max<f32>(1.0 - (now - s.shot_ns).to_f32() / 220_000_000.0, 0.0) }
+    if s.recording { s.seconds = (now - s.started_ns) / 1_000_000_000 }
+    if s.pressed {
+        s.pressed = false
+        if s.recording { return .StopVideo }
+        if s.due_ns > 0 { s.due_ns = 0; s.left = 0; return .None }
+        if !s.live || s.stacking > 0 { return .None }
+        s.due_ns = now + s.timer * 1_000_000_000
+        // A zero timer is due straight away, below.
+        if s.due_ns == 0 { s.due_ns = 1 }
+    }
+    if s.due_ns == 0 { return .None }
+    if now < s.due_ns {
+        s.left = (s.due_ns - now + 999_999_999) / 1_000_000_000
+        return .None
+    }
+    s.due_ns = 0
+    s.left = 0
+    if s.video { return .StartVideo }
+    s.shot_ns = now
+    s.blink = 1.0
+    .Photo
+}
+
+pub fn clock_text(seconds: u64) -> str {
+    let m = seconds / 60
+    let s = seconds % 60
+    if s < 10 { "$m:0$s" } else { "$m:$s" }
+}

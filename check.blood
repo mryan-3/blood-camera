@@ -1,0 +1,67 @@
+/// `--check` tests the camera without a window, and `--demo` draws a made-up picture.
+namespace camera
+
+/// Colour bars with a dark-to-light strip underneath.
+fn test_card(w: u64, h: u64) -> Vec<u8> {
+    let colors: [u32; 7] = [0xc8c8c8, 0xc3bd3c, 0x46b9bd, 0x4ab04e, 0xb050a8, 0xb83c37, 0x3a55b5]
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let grey = (x * 255 / w).to_u32()
+            let c = if y * 4 < h * 3 { colors[x * 7 / w] } else { (grey << 16) | (grey << 8) | grey }
+            px.push(((c >> 16) & 255).to_u8())
+            px.push(((c >> 8) & 255).to_u8())
+            px.push((c & 255).to_u8())
+            px.push(255)
+        }
+    }
+    px
+}
+
+/// Sets up the picture `--demo` draws. Add `video`, `count` or `broken` to see those.
+fn pose(mut s: State) needs { std.sys.Host } {
+    let args = std.os.args()
+    s.live = !args.contains("broken")
+    s.has_last = s.live
+    s.look.light = 0.2
+    s.note = if s.live { "Photo saved" } else { "" }
+    if !s.live { s.problem = problem_text(16) }
+    if args.contains("count") { s.left = 3; s.due_ns = 1; s.timer = 3; s.grid = true }
+    if args.contains("video") { s.video = true; s.recording = true; s.seconds = 65; s.night = true; s.knob = .Zoom; s.zoom = 2.0 }
+}
+
+/// Reads 60 frames, reports the speed, and keeps nothing.
+fn check() -> u8 needs { std.sys.Host, camera.v4l2.Sys } {
+    let d = match try camera.v4l2.open(c"/dev/video0") {
+        .Ok(d) => move d
+        .Err(e) => { std.sys.Stdio.eprintln(problem_text(e.code)); return 1 }
+    }
+    let work = Work {}
+    let frames: u64 = 0
+    let bad: u64 = 0
+    let decode_ns: u64 = 0
+    let render_ns: u64 = 0
+    let from: u64 = 0
+    let s = State { zoom: 1.5, look: camera.look.Look { light: 0.3, contrast: 0.1, color: 0.2, warmth: 0.1 } }
+    let start = std.sys.Clock.now()
+    while frames < 60 && std.sys.Clock.now() < start + 10_000_000_000 {
+        match try d.read(mut work.jpeg) {
+            .Ok(got) => if !got { std.time.sleep(std.time.millis(2)); continue }
+            .Err(e) => { std.sys.Stdio.eprintln(problem_text(e.code)); d.close(); return 1 }
+        }
+        if from == 0 { from = std.sys.Clock.now() }
+        let a = std.sys.Clock.now()
+        if !decode(mut work, d.w, d.h) { bad += 1; continue }
+        let b = std.sys.Clock.now()
+        render(s, mut work, d.w, d.h)
+        decode_ns += b - a
+        render_ns += std.sys.Clock.now() - b
+        frames += 1
+    }
+    let spent = std.sys.Clock.now() - from
+    d.close()
+    if frames < 2 { std.sys.Stdio.eprintln("The camera opened but sent no pictures."); return 1 }
+    std.sys.Stdio.eprintln("${d.w}x${d.h}, ${(frames - 1) * 1_000_000_000 / spent} frames a second, $bad unreadable")
+    std.sys.Stdio.eprintln("Each frame: ${decode_ns / frames / 1000} us to unpack, ${render_ns / frames / 1000} us to correct")
+    0
+}

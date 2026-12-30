@@ -1,0 +1,270 @@
+/// Joins the camera, the window and the disk.
+namespace camera
+
+/// The pictures being worked on. They are reused from frame to frame.
+priv struct Work {
+    jpeg: Vec<u8> = []
+    raw: Vec<u8> = []
+    shown: Vec<u8> = []
+    stack: camera.look.Stack = camera.look.Stack {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, camera.v4l2.Sys, ui.WindowHost } {
+        let args = std.os.args()
+        if args.contains("--check") { return check() }
+        run(args.contains("--demo"))
+    }
+}
+
+priv fn problem_text(code: i32) -> str {
+    if code == std.os.EBUSY { "Another app is using the camera. Close it, then try again." }
+    else if code == std.os.ENOENT || code == 19 { "No camera found. Plug one in, then try again." }
+    else if code == std.os.EACCES { "This account is not allowed to use the camera." }
+    else { "The camera did not start (error $code)." }
+}
+
+priv fn connect(mut s: State) -> camera.v4l2.Device needs { camera.v4l2.Sys } {
+    match move (try camera.v4l2.open(c"/dev/video0")) {
+        .Ok(d) => { s.fd = d.fd; s.problem = ""; d }
+        .Err(e) => { s.fd = -1; s.live = false; s.problem = problem_text(e.code); camera.v4l2.closed() }
+    }
+}
+
+priv fn decode(mut work: Work, w: u64, h: u64) -> bool {
+    work.raw.clear()
+    match try image.decode_jpeg_into(work.jpeg.view_of(), image.Caps.default(), image.JpegOptions {}, mut work.raw) {
+        .Ok(size) => size.0.to_u64() == w && size.1.to_u64() == h
+        .Err(_) => false
+    }
+}
+
+/// "~/Pictures/Camera/2026-12-30 09.41.07.jpg", with a number added if that name is taken.
+priv fn new_path(folder: str, ext: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = "$home/$folder/Camera"
+    std.sys.Fs.make_dir_all(dir)?
+    let now = std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })?
+    let stem = std.time.format_civil(now, "%F %H.%M.%S")
+    let path = "$dir/$stem.$ext"
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = "$dir/$stem ($n).$ext"
+        n += 1
+    }
+    path
+}
+
+priv fn save_photo(px: Vec<u8>, w: u64, h: u64) -> str needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
+    let path = new_path("Pictures", "jpg")?
+    let picture = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px.clone() }
+    std.sys.Fs.write(path, image.jpeg_encode(picture, 94)?)?
+    path
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Camera", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1060.0, h: 644.0 }, min: .Some(ui.Size { w: 960.0, h: 600.0 }) }
+        theme: .Light
+    })
+    if s.fd >= 0 { sh.fd(s.fd, .Frame) }
+    // Also notices a camera that has gone quiet.
+    sh.every("pulse", std.time.millis(1000), .Frame)
+}
+
+/// Puts the picture on the graphics card in place of the one `id` names.
+priv fn show(mut r: ui.app.Runner<Win, Msg>, mut id: ui.ImageId, px: Vec<u8>, w: u64, h: u64) needs { ui.WindowHost } {
+    let _ = r.with_window(.Main) { mut win =>
+        let next = win.replace_image(id, px.view_of(), w, h)
+        if !next.is_none() { id = next }
+    }
+}
+
+/// A small copy of the picture for the "last photo" button.
+priv fn show_last(mut r: ui.app.Runner<Win, Msg>, mut id: ui.ImageId, px: Vec<u8>, w: u64, h: u64) needs { ui.WindowHost } {
+    let whole = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px.clone() }
+    match try image.resample(whole, 288, 162, .Box) {
+        .Ok(small) => show(mut r, mut id, small.pixels, 288, 162)
+        .Err(_) => {}
+    }
+}
+
+priv fn run(demo: bool) -> u8 needs { std.sys.Host, camera.v4l2.Sys, ui.WindowHost } {
+    let s = State {}
+    let work = Work {}
+    let device = camera.v4l2.closed()
+    let video: Option<std.sys.IoChild> = .None
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.font(TEXT, "assets/fonts/Barlow-Medium.ttf")
+    r.font(BOLD, "assets/fonts/Barlow-SemiBold.ttf")
+    let w: u64 = 1280
+    let h: u64 = 720
+    if demo { pose(mut s) }
+    else { device = connect(mut s) }
+    let last_frame = r.now_ns()
+    let demo_sent = false
+    let opened = false
+
+    while r.next(mut s, shell, draw, update) {
+        if !opened { opened = true; last_frame = r.now_ns() }
+        if demo {
+            if !demo_sent {
+                demo_sent = true
+                work.raw = test_card(w, h)
+                show_last(mut r, mut s.last_picture, work.raw, w, h)
+            }
+            show(mut r, mut s.preview, work.raw, w, h)
+            r.invalidate(.Main)
+            continue
+        }
+        let now = r.now_ns()
+
+        let fresh = false
+        let lost: Option<i32> = .None
+        if s.fd >= 0 {
+            w = device.w
+            h = device.h
+            match try device.read(mut work.jpeg) {
+                .Ok(got) => fresh = got && decode(mut work, w, h)
+                .Err(e) => lost = .Some(e.code)
+            }
+        }
+        if fresh { last_frame = now }
+        if s.fd >= 0 && now > last_frame + 6_000_000_000 { lost = .Some(19) }
+        if lost.is_some() || s.retry {
+            if lost is .Some(c) { s.problem = problem_text(c) }
+            s.live = false
+            s.fd = -1
+            device.close()
+            if s.recording { stop_video(mut s, mut video) }
+        }
+        if s.retry {
+            s.retry = false
+            device = connect(mut s)
+            last_frame = now
+        }
+        device.allow_slow(s.night)
+        if s.auto {
+            s.auto = false
+            if work.raw.len() > 0 { s.look = camera.look.auto(work.raw.view_of(), s.look) }
+        }
+
+        if fresh {
+            s.live = true
+            s.aspect = w.to_f32() / h.to_f32()
+            render(s, mut work, w, h)
+            show(mut r, mut s.preview, work.shown, w, h)
+            if s.recording {
+                if !add_frame(mut video, work.shown) { stop_video(mut s, mut video) }
+            }
+            if s.stacking > 0 {
+                work.stack.add(work.raw.view_of())
+                s.stacking -= 1
+                if s.stacking == 0 {
+                    work.raw = work.stack.finish()
+                    render(s, mut work, w, h)
+                    take_photo(mut s, work, w, h)
+                    show_last(mut r, mut s.last_picture, work.shown, w, h)
+                }
+            }
+        }
+
+        let action = advance(mut s, now)
+        match action {
+            .None => {}
+            .Photo => if s.night { s.stacking = NIGHT_FRAMES; s.note = "Hold still" } else {
+                take_photo(mut s, work, w, h)
+                show_last(mut r, mut s.last_picture, work.shown, w, h)
+            }
+            .StartVideo => start_video(mut s, mut video, w, h, now)
+            .StopVideo => {
+                stop_video(mut s, mut video)
+                show_last(mut r, mut s.last_picture, work.shown, w, h)
+            }
+        }
+        if s.open_last {
+            s.open_last = false
+            let cmd = std.sys.command("xdg-open")
+            cmd.args = [s.last.clone()]
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if ran.is_none() { s.note = "Could not open it" }
+        }
+        if fresh || lost.is_some() || action != .None { r.invalidate(.Main) }
+    }
+    stop_video(mut s, mut video)
+    discard(move video)
+    device.close()
+    if opened { 0 } else { 2 }
+}
+
+priv fn render(s: State, mut work: Work, w: u64, h: u64) {
+    let view = camera.look.View { mirror: s.mirror, zoom: s.zoom }
+    camera.look.apply(work.raw.view_of(), w, h, view, camera.look.Tables.of(s.look), mut work.shown)
+}
+
+priv fn saved(mut s: State, path: str, note: str) {
+    s.last = path.clone()
+    s.has_last = true
+    s.note = note.clone()
+}
+
+priv fn take_photo(mut s: State, work: Work, w: u64, h: u64) needs { std.sys.Host } {
+    let done: Option<str> = try save_photo(work.shown, w, h)
+    match done {
+        .Some(path) => saved(mut s, path, "Photo saved")
+        .None => s.note = "Photo not saved. Is the disk full?"
+    }
+}
+
+priv fn start_video(mut s: State, mut video: Option<std.sys.IoChild>, w: u64, h: u64, now: u64) needs { std.sys.Host } {
+    stop_video(mut s, mut video)
+    let path = new_path("Videos", "mp4") catch { std.sys.IoError { .. } => { s.note = "The Videos folder can't be written to"; return } }
+    match move (try camera.recorder.start(w, h, camera.recorder.microphone(), path)) {
+        .Ok(child) => {
+            let old = move video
+            video = .Some(move child)
+            discard(move old)
+            s.last = path
+            s.recording = true
+            s.started_ns = now
+            s.seconds = 0
+        }
+        .Err(_) => s.note = "Video needs ffmpeg installed"
+    }
+}
+
+/// Returns `false` when ffmpeg has stopped listening.
+priv fn add_frame(mut video: Option<std.sys.IoChild>, px: Vec<u8>) -> bool {
+    let old = move video
+    match move old {
+        .Some(child) => {
+            let ok = (try child.write_all(px.view_of())).is_ok()
+            video = .Some(move child)
+            ok
+        }
+        .None => { video = .None; false }
+    }
+}
+
+priv fn stop_video(mut s: State, mut video: Option<std.sys.IoChild>) needs { std.sys.Host } {
+    s.recording = false
+    let old = move video
+    video = .None
+    match move old {
+        .Some(child) => {
+            let problem = camera.recorder.finish(move child)
+            if problem.is_empty() { let path = s.last.clone(); saved(mut s, path, "Video saved") } else { s.note = problem }
+        }
+        .None => {}
+    }
+}
+
+priv fn discard(move video: Option<std.sys.IoChild>) needs { std.sys.Host } {
+    match move video {
+        .Some(child) => std.sys.IoChild.abort(move child)
+        .None => {}
+    }
+}

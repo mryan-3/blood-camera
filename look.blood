@@ -1,0 +1,146 @@
+/// Light and colour correction, mirroring and zoom. The preview, photos and videos all use
+/// the same result, so what you see is what you save.
+namespace camera.look
+
+/// Each value runs from -1 to 1. Zero leaves the picture alone.
+@derive(Copy, Eq, Show)
+pub struct Look { light: f32 = 0.0, contrast: f32 = 0.0, color: f32 = 0.0, warmth: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct View { mirror: bool = false, zoom: f32 = 1.0 }
+
+pub struct Tables { r: Vec<u8>, g: Vec<u8>, b: Vec<u8>, sat: i32 }
+
+priv fn to_byte(x: f32) -> u8 {
+    let v = std.num.clamp<f32>(x * 255.0 + 0.5, 0.0, 255.0)
+    v.to_u8()
+}
+
+pub fn Tables.of(l: Look) -> Tables {
+    let t = Tables { r: [], g: [], b: [], sat: (256.0 * (1.0 + l.color)).to_i32() }
+    let gamma = std.f32.pow(2.0, -l.light)
+    for i in 0..256u64 {
+        let x = std.f32.pow(i.to_f32() / 255.0, gamma)
+        let y = 0.5 + (x - 0.5) * (1.0 + 0.6 * l.contrast)
+        t.r.push(to_byte(y * (1.0 + 0.18 * l.warmth)))
+        t.g.push(to_byte(y))
+        t.b.push(to_byte(y * (1.0 - 0.18 * l.warmth)))
+    }
+    t
+}
+
+@inline(always)
+priv fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// Writes the corrected `w` by `h` RGBA picture `src` into `out`.
+pub fn apply(src: [u8], w: u64, h: u64, view: View, t: Tables, mut out: Vec<u8>) {
+    let total = w * h * 4
+    if src.len() < total { return }
+    if out.len() != total { out = Vec.filled(total, 255u8) }
+    let dst = out.view_of_mut()
+    let zoom = std.num.clamp<f32>(view.zoom, 1.0, 4.0)
+    let step = (65536.0 / zoom).to_u64()
+    let x0 = (w * 65536 - w * step) / 2
+    let y0 = (h * 65536 - h * step) / 2
+    let columns: Vec<u64> = []
+    for x in 0..w {
+        let from = if view.mirror { w - 1 - x } else { x }
+        columns.push(x0 + from * step)
+    }
+    let smooth = step < 65536
+    for y in 0..h {
+        let fy = y0 + y * step
+        let row = (fy >> 16) * w * 4
+        let below = if (fy >> 16) + 1 < h { row + w * 4 } else { row }
+        let v = ((fy >> 8) & 255).to_i32()
+        for x in 0..w {
+            let fx = columns[x]
+            let sx = fx >> 16
+            let a = row + sx * 4
+            let r = src[a].to_i32()
+            let g = src[a + 1].to_i32()
+            let b = src[a + 2].to_i32()
+            if smooth {
+                let u = ((fx >> 8) & 255).to_i32()
+                let right: u64 = if sx + 1 < w { 4 } else { 0 }
+                let c = below + sx * 4
+                r = blend(r, src[a + right].to_i32(), src[c].to_i32(), src[c + right].to_i32(), u, v)
+                g = blend(g, src[a + right + 1].to_i32(), src[c + 1].to_i32(), src[c + right + 1].to_i32(), u, v)
+                b = blend(b, src[a + right + 2].to_i32(), src[c + 2].to_i32(), src[c + right + 2].to_i32(), u, v)
+            }
+            r = t.r[r.to_u64()].to_i32()
+            g = t.g[g.to_u64()].to_i32()
+            b = t.b[b.to_u64()].to_i32()
+            if t.sat != 256 {
+                let grey = (77 * r + 150 * g + 29 * b) >> 8
+                r = grey + (((r - grey) * t.sat) >> 8)
+                g = grey + (((g - grey) * t.sat) >> 8)
+                b = grey + (((b - grey) * t.sat) >> 8)
+            }
+            let at = (y * w + x) * 4
+            dst[at] = clip(r)
+            dst[at + 1] = clip(g)
+            dst[at + 2] = clip(b)
+        }
+    }
+}
+
+@inline(always)
+priv fn blend(a: i32, b: i32, c: i32, d: i32, u: i32, v: i32) -> i32 {
+    let top = a * (256 - u) + b * u
+    let low = c * (256 - u) + d * u
+    (top * (256 - v) + low * v) >> 16
+}
+
+/// Picks light and contrast for the picture by looking at how bright it is.
+pub fn auto(src: [u8], now: Look) -> Look {
+    let counts: [u64; 256] = [0u64; 256]
+    let n: u64 = 0
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 3 < src.len() {
+        let y = (77 * src[i].to_u64() + 150 * src[i + 1].to_u64() + 29 * src[i + 2].to_u64()) >> 8
+        counts[y] += 1
+        sum += y
+        n += 1
+        i += 64
+    }
+    if n == 0 { return now }
+    let mean = std.num.clamp<f32>(sum.to_f32() / n.to_f32() / 255.0, 0.02, 0.98)
+    // The gamma that moves the average to a comfortable 0.46.
+    let gamma = std.f32.ln(0.46) / std.f32.ln(mean)
+    let light = std.num.clamp<f32>(-std.f32.ln(gamma) / std.f32.ln(2.0), -0.6, 0.8)
+    let low = percentile(counts, n / 50)
+    let high = percentile(counts, n - n / 50)
+    let spread = (high - low).to_f32() / 255.0
+    let contrast = std.num.clamp<f32>((0.8 - spread) * 0.8, 0.0, 0.4)
+    Look { light, contrast, ..now }
+}
+
+priv fn percentile(counts: [u64; 256], want: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..256u64 {
+        seen += counts[i]
+        if seen > want { return i }
+    }
+    255
+}
+
+/// Adds up several frames. Their average has much less grain than any one of them.
+pub struct Stack { sums: Vec<u32> = [], count: u32 = 0 }
+
+pub fn Stack.add(mut s: Stack, px: [u8]) {
+    if s.sums.len() != px.len() { s.sums = Vec.filled(px.len(), 0u32); s.count = 0 }
+    let sums = s.sums.view_of_mut()
+    for i in 0..px.len() { sums[i] += px[i].to_u32() }
+    s.count += 1
+}
+
+pub fn Stack.finish(mut s: Stack) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.sums.len())
+    let n = std.num.max<u32>(s.count, 1)
+    for v in s.sums { out.push(((v + n / 2) / n).to_u8()) }
+    s.sums.clear()
+    s.count = 0
+    out
+}

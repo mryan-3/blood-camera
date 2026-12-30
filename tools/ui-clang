@@ -1,0 +1,6 @@
+#!/bin/sh
+# Clang 19 and wgpu-native from the home folder, for Blood's window library.
+gpu="$HOME/.local/wgpu-native"
+llvm="$HOME/.local/clang-19/usr/lib"
+export LD_LIBRARY_PATH="$llvm/llvm-19/lib:$llvm/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$llvm/llvm-19/bin/clang" -DUI_LINUX_HAS_WGPU=1 -I"$gpu/include" -L"$gpu/lib" -Wl,-rpath,"$gpu/lib" "$@"

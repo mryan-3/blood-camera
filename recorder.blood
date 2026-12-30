@@ -1,0 +1,33 @@
+/// Saves video by handing frames to ffmpeg, which adds the microphone and writes an MP4.
+namespace camera.recorder
+
+pub fn arguments(w: u64, h: u64, mic: Vec<str>, path: str) -> Vec<str> {
+    let a: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y",
+        "-use_wallclock_as_timestamps", "1", "-thread_queue_size", "8",
+        "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${w}x${h}", "-framerate", "30", "-i", "pipe:0"]
+    for m in mic { a.push(m.clone()) }
+    for x in ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r", "30", "-c:a", "aac", "-b:a", "160k",
+        "-shortest", "-movflags", "+faststart"] { a.push(x.clone()) }
+    a.push(path.clone())
+    a
+}
+
+/// The laptop's default microphone.
+pub fn microphone() -> Vec<str> { ["-thread_queue_size", "1024", "-f", "pulse", "-i", "default"] }
+
+pub fn start(w: u64, h: u64, mic: Vec<str>, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = arguments(w, h, mic, path)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Ends the video and waits for the file to be complete. Returns what went wrong, or "".
+pub fn finish(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+    child.close_stdin()
+    let done = try std.sys.IoChild.close(move child)
+    match done {
+        .Ok(out) => if out.status is .Code { code: 0 } { "" } else { "The video did not finish saving. ${out.stderr.trim()}" }
+        .Err(e) => "$e"
+    }
+}

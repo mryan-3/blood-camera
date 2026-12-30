@@ -1,0 +1,161 @@
+/// The webcam, read straight from the Linux kernel (Video4Linux2) as JPEG frames.
+namespace camera.v4l2
+
+priv const KIND_CAPTURE: u32 = 1
+priv const MEMORY_MMAP: u32 = 1
+priv const MJPG: u32 = 0x4750_4a4d
+priv const BUFFERS: u32 = 4
+priv const FLAG_ERROR: u32 = 0x40
+
+priv const S_FMT: u64 = 0xC0D0_5605
+priv const REQBUFS: u64 = 0xC014_5608
+priv const QUERYBUF: u64 = 0xC058_5609
+priv const QBUF: u64 = 0xC058_560F
+priv const DQBUF: u64 = 0xC058_5611
+priv const STREAMON: u64 = 0x4004_5612
+priv const STREAMOFF: u64 = 0x4004_5613
+priv const S_PARM: u64 = 0xC0CC_5616
+priv const G_CTRL: u64 = 0xC008_561B
+priv const S_CTRL: u64 = 0xC008_561C
+/// Lets the camera drop below 30 frames a second in dim light, for a brighter picture.
+priv const SLOW_EXPOSURE: u32 = 0x009a_0903
+
+@repr(C) @derive(Copy)
+pub struct Format {
+    kind: u32 = 1, pad: u32 = 0
+    width: u32 = 0, height: u32 = 0, pixels: u32 = 0
+    field: u32 = 0, line_bytes: u32 = 0, image_bytes: u32 = 0
+    rest: [u8; 176] = [0u8; 176]
+}
+
+@repr(C) @derive(Copy)
+pub struct Request { count: u32 = 0, kind: u32 = 1, memory: u32 = 1, caps: u32 = 0, flags: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Buffer {
+    index: u32 = 0, kind: u32 = 1, used: u32 = 0, flags: u32 = 0, field: u32 = 0, pad: u32 = 0
+    stamp: [u64; 2] = [0u64; 2]
+    timecode: [u32; 4] = [0u32; 4]
+    sequence: u32 = 0, memory: u32 = 1
+    offset: u64 = 0
+    length: u32 = 0, reserved: u32 = 0, request_fd: u32 = 0, tail: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Rate { kind: u32 = 1, caps: u32 = 0, mode: u32 = 0, num: u32 = 1, den: u32 = 30, rest: [u32; 46] = [0u32; 46] }
+
+@repr(C) @derive(Copy)
+pub struct Control { id: u32 = 0, value: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Kind { value: i32 = 1 }
+
+pub extern service Sys {
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn format(fd: i32, request: u64, ...mut value: Format) -> i32 fails { std.os.Errno } = "ioctl"
+    fn request(fd: i32, request: u64, ...mut value: Request) -> i32 fails { std.os.Errno } = "ioctl"
+    fn buffer(fd: i32, request: u64, ...mut value: Buffer) -> i32 fails { std.os.Errno } = "ioctl"
+    fn rate(fd: i32, request: u64, ...mut value: Rate) -> i32 fails { std.os.Errno } = "ioctl"
+    fn control(fd: i32, request: u64, ...mut value: Control) -> i32 fails { std.os.Errno } = "ioctl"
+    fn stream(fd: i32, request: u64, ...mut value: Kind) -> i32 fails { std.os.Errno } = "ioctl"
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap"
+    fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+@derive(Copy)
+priv struct Mapped { at: u64, bytes: u64 }
+
+/// An open, streaming webcam. Call `close` when done with it.
+pub struct Device {
+    pub fd: i32
+    pub w: u64
+    pub h: u64
+    priv maps: Vec<Mapped>
+    /// The slow exposure setting now, and as it was before this app. -1 when there is none.
+    priv slow: i32 = -1
+    priv slow_before: i32 = -1
+}
+
+/// A device that is not open.
+pub fn closed() -> Device { Device { fd: -1, w: 0, h: 0, maps: [] } }
+
+/// Opens `path` and starts it at up to 1280x720, 30 frames a second.
+pub fn open(path: std.ffi.CStr) -> Device needs { Sys } fails { std.os.Errno } {
+    // O_RDWR | O_NONBLOCK | O_CLOEXEC
+    let fd = Sys.open(path, 0x80802, 0)?
+    let d = Device { fd, w: 0, h: 0, maps: [] }
+    match try start(mut d) {
+        .Ok(_) => d
+        .Err(e) => { d.close(); fail e }
+    }
+}
+
+priv fn start(mut d: Device) needs { Sys } fails { std.os.Errno } {
+    let f = Format { width: 1280, height: 720, pixels: MJPG }
+    let _ = Sys.format(d.fd, S_FMT, mut f)?
+    if f.pixels != MJPG { fail std.os.Errno { code: std.os.EINVAL } }
+    d.w = f.width.to_u64()
+    d.h = f.height.to_u64()
+    let c = Control { id: SLOW_EXPOSURE }
+    if (try Sys.control(d.fd, G_CTRL, mut c)).is_ok() { d.slow = c.value; d.slow_before = c.value }
+    d.allow_slow(false)
+    let rate = Rate {}
+    // Some cameras have a fixed rate and refuse this. They still work.
+    let _ = try Sys.rate(d.fd, S_PARM, mut rate)
+    let req = Request { count: BUFFERS }
+    let _ = Sys.request(d.fd, REQBUFS, mut req)?
+    for i in 0..req.count {
+        let b = Buffer { index: i }
+        let _ = Sys.buffer(d.fd, QUERYBUF, mut b)?
+        let bytes = b.length.to_u64()
+        let at = Sys.mmap(0, bytes, 3, 1, d.fd, b.offset)
+        if at == std.u64.MAX { fail std.os.Errno { code: std.os.ENOMEM } }
+        d.maps.push(Mapped { at, bytes })
+        let _ = Sys.buffer(d.fd, QBUF, mut b)?
+    }
+    let kind = Kind {}
+    let _ = Sys.stream(d.fd, STREAMON, mut kind)?
+}
+
+/// Copies the newest waiting frame into `jpeg`. Returns `false` when none is ready.
+/// Older waiting frames are dropped, so a slow moment never leaves the preview lagging.
+pub fn Device.read(mut d: Device, mut jpeg: Vec<u8>) -> bool needs { Sys } fails { std.os.Errno } {
+    let got = false
+    for _ in 0..BUFFERS {
+        let b = Buffer {}
+        match try Sys.buffer(d.fd, DQBUF, mut b) {
+            .Ok(_) => {}
+            .Err(e) => { if e.code == std.os.EAGAIN { return got }; fail e }
+        }
+        let map = d.maps[b.index.to_u64()]
+        let used = std.num.min<u64>(b.used.to_u64(), map.bytes)
+        if used > 0 && (b.flags & FLAG_ERROR) == 0 {
+            jpeg = Vec.filled(used, 0u8)
+            let _ = Sys.copy(mut jpeg.view_of_mut(), map.at, used)
+            got = true
+        }
+        let _ = Sys.buffer(d.fd, QBUF, mut b)?
+    }
+    got
+}
+
+/// Trades a smooth picture for a brighter one in dim light. Cameras without the setting ignore it.
+pub fn Device.allow_slow(mut d: Device, yes: bool) needs { Sys } {
+    let want: i32 = if yes { 1 } else { 0 }
+    if d.fd < 0 || d.slow < 0 || d.slow == want { return }
+    let c = Control { id: SLOW_EXPOSURE, value: want }
+    d.slow = if (try Sys.control(d.fd, S_CTRL, mut c)).is_ok() { want } else { -1 }
+}
+
+pub fn Device.close(mut d: Device) needs { Sys } {
+    if d.fd < 0 { return }
+    d.allow_slow(d.slow_before == 1)
+    let kind = Kind {}
+    let _ = try Sys.stream(d.fd, STREAMOFF, mut kind)
+    for m in d.maps { let _ = Sys.munmap(m.at, m.bytes) }
+    d.maps.clear()
+    let _ = Sys.close(d.fd)
+    d.fd = -1
+}
